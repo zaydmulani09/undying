@@ -4,8 +4,8 @@ use common::*;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-fn load_with_poison(name: &str, port: u16, extra: &[&str]) {
-    let g = launch_kv(name, &[], port, extra);
+fn load_with_poison(name: &str, port: u16, opts: &[&str], extra: &[&str]) {
+    let g = launch_kv(name, opts, port, extra);
     let p = port.to_string();
     let (out, detail) = run_kvload(&["load", "--port", &p, "--clients", "8", "--duration", "6", "--poison-ms", "25"]);
     println!("{}\n{}", out, detail);
@@ -23,12 +23,17 @@ fn load_with_poison(name: &str, port: u16, extra: &[&str]) {
 
 #[test]
 fn load_with_poison_epoll() {
-    load_with_poison("load_epoll", 21101, &[]);
+    load_with_poison("load_epoll", 21101, &[], &[]);
 }
 
 #[test]
 fn load_with_poison_poll() {
-    load_with_poison("load_poll", 21102, &["poll"]);
+    load_with_poison("load_poll", 21102, &[], &["poll"]);
+}
+
+#[test]
+fn load_with_poison_ptrace_syscall_stops() {
+    load_with_poison("load_nosec", 21114, &["--no-seccomp"], &[]);
 }
 
 #[test]

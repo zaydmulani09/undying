@@ -232,3 +232,9 @@ pub fn si_code_name(sig: i32, code: i32) -> &'static str {
         _ => "",
     }
 }
+
+pub fn write_mem_force(pid: i32, addr: u64, buf: &[u8]) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let f = std::fs::OpenOptions::new().write(true).open(format!("/proc/{}/mem", pid))?;
+    f.write_all_at(buf, addr)
+}

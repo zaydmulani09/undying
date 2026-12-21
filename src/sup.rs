@@ -1,5 +1,6 @@
 use crate::procfs::{self, EpollState, FdKind};
 use crate::seccomp::{self, Class};
+use crate::stub::{self, Arg, Stub};
 use crate::sys::{self, Regs, Wait};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::CString;
@@ -45,6 +46,7 @@ struct Snapshot {
     post_restore: bool,
     id: u64,
     parent: i32,
+    stub: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +117,7 @@ pub struct Sup {
     chain_victims: VecDeque<u64>,
     tcb_addr: Option<u64>,
     last_wait_seq: u64,
+    stub: Option<u64>,
     last_insn: Option<u64>,
     stopping: bool,
     exit_code: Option<i32>,
@@ -271,6 +274,7 @@ impl Sup {
             chain_victims: VecDeque::new(),
             tcb_addr: None,
             last_wait_seq: 0,
+            stub: None,
             last_insn: None,
             stopping: false,
             exit_code: None,
@@ -414,6 +418,7 @@ impl Sup {
         self.reads.clear();
         self.chain_victims.clear();
         self.tcb_addr = None;
+        self.stub = None;
         self.consumed = true;
         self.fresh_after_newest = false;
         self.next_post_restore = false;
@@ -885,6 +890,7 @@ impl Sup {
             post_restore: self.next_post_restore,
             id: self.snap_id,
             parent: if self.attach { self.live } else { 0 },
+            stub: self.stub,
         });
         self.next_post_restore = false;
         self.last_snap = Instant::now();
@@ -1066,22 +1072,199 @@ impl Sup {
         } else {
             let _ = sys::set_options(pid, self.opts());
         }
-        let insn = s.regs.rip;
-        let mut scratch = (s.regs.rsp - 2048) & !0xf;
-        let mut mapped = false;
-        if sys::write_mem(pid, scratch, &[0u8; 512]).is_err() {
-            let m = self.inject(pid, insn, NR_MMAP, &[0, 4096, 3, 0x22, u64::MAX, 0])?;
-            if m < 0 {
-                return Err(io::Error::from_raw_os_error((-m) as i32));
-            }
-            scratch = m as u64;
-            mapped = true;
-        }
+        let present: Vec<ReadRec> = victims
+            .iter()
+            .filter(|v| procfs::fd_kind(pid, v.fd) == Some(FdKind::Socket(v.ino)))
+            .cloned()
+            .collect();
         let rebuild = self.last_wait_seq >= s.seq
             || s.epolls.iter().any(|ep| match procfs::epoll_state(pid, ep.fd) {
                 Some(now) => !same_regs(&now.regs, &ep.regs),
                 None => true,
             });
+        let mut stub_addr = s.stub;
+        let dropped = match self.restore_stub(&s, &present, rebuild, &mut stub_addr) {
+            Ok(d) => d,
+            Err(e) => {
+                if !self.live_ok(pid) {
+                    return Err(e);
+                }
+                self.restore_slow(&s, &present, rebuild)?
+            }
+        };
+        for (v, _) in &dropped {
+            self.chain_victims.push_back(v.ino);
+        }
+        sys::set_regs(pid, &s.regs)?;
+        self.live = pid;
+        self.live_tids.clear();
+        self.live_tids.insert(pid);
+        self.skip.clear();
+        self.stub = stub_addr;
+        self.consumed = true;
+        self.fresh_after_newest = false;
+        self.next_post_restore = true;
+        self.epfds = s.epolls.iter().map(|e| e.fd).collect();
+        if self.orig_threads > 1 && !self.warned_threads {
+            self.warned_threads = true;
+            self.log(&format!(
+                "note: the restored process has 1 thread; the original had {}. Idle helper threads are not recreated.",
+                self.orig_threads
+            ));
+        }
+        self.resume(pid, 0);
+        Ok(dropped)
+    }
+
+    fn live_ok(&self, pid: i32) -> bool {
+        std::path::Path::new(&format!("/proc/{}/stat", pid)).exists()
+    }
+
+    fn run_stub(&mut self, pid: i32, st: &mut Stub) -> io::Result<()> {
+        let end = st.finish();
+        sys::write_mem_force(pid, st.base, &st.code)?;
+        if !st.data.is_empty() {
+            sys::write_mem_force(pid, st.base + stub::CODE_MAX as u64, &st.data)?;
+        }
+        let mut r = sys::get_regs(pid)?;
+        r.rip = st.base;
+        r.orig_rax = u64::MAX;
+        sys::set_regs(pid, &r)?;
+        sys::cont(pid, 0)?;
+        loop {
+            match self.sync_wait(pid)? {
+                Wait::Stopped(_, libc::SIGTRAP, 0) => {
+                    if sys::get_regs(pid)?.rip == end {
+                        return Ok(());
+                    }
+                    sys::cont(pid, 0)?;
+                }
+                _ => sys::cont(pid, 0)?,
+            }
+        }
+    }
+
+    fn restore_stub(
+        &mut self,
+        s: &Snapshot,
+        present: &[ReadRec],
+        rebuild: bool,
+        stub_addr: &mut Option<u64>,
+    ) -> io::Result<Vec<(ReadRec, String)>> {
+        let pid = s.pid;
+        let scratch = (s.regs.rsp - 8192) & !0xf;
+        sys::write_mem(pid, scratch, &[0u8; 4096])?;
+        let base = match *stub_addr {
+            Some(b) => b,
+            None => {
+                let m = self.inject(pid, s.regs.rip, NR_MMAP, &[0, stub::PAGE, 5, 0x22, u64::MAX, 0])?;
+                if m < 0 {
+                    return Err(io::Error::from_raw_os_error((-m) as i32));
+                }
+                *stub_addr = Some(m as u64);
+                m as u64
+            }
+        };
+        let mut info: Vec<(ReadRec, i32, String)> = Vec::new();
+        for chunk in present.chunks(16) {
+            let mut st = Stub::new(base);
+            let mut pre = vec![0u8; 4096];
+            for (i, v) in chunk.iter().enumerate() {
+                let t = scratch + (i * 16) as u64;
+                pre[i * 16 + 8..i * 16 + 12].copy_from_slice(&4i32.to_le_bytes());
+                let addr = scratch + 256 + (i * 128) as u64;
+                let alen = scratch + 2560 + (i * 8) as u64;
+                pre[2560 + i * 8..2560 + i * 8 + 4].copy_from_slice(&128i32.to_le_bytes());
+                st.syscall(NR_GETSOCKOPT, &[Arg::Imm(v.fd as u64), Arg::Imm(libc::SOL_SOCKET as u64), Arg::Imm(libc::SO_TYPE as u64), Arg::Imm(t), Arg::Imm(t + 8)]);
+                st.syscall(NR_GETPEERNAME, &[Arg::Imm(v.fd as u64), Arg::Imm(addr), Arg::Imm(alen)]);
+                st.store_result(scratch + 3072 + (i * 8) as u64);
+            }
+            sys::write_mem(pid, scratch, &pre)?;
+            self.run_stub(pid, &mut st)?;
+            let mut out = vec![0u8; 4096];
+            sys::read_mem(pid, scratch, &mut out)?;
+            for (i, v) in chunk.iter().enumerate() {
+                let ty = i32::from_le_bytes(out[i * 16..i * 16 + 4].try_into().unwrap());
+                let rc = i64::from_le_bytes(out[3072 + i * 8..3072 + i * 8 + 8].try_into().unwrap());
+                let peer = if rc >= 0 {
+                    sockaddr_str(&out[256 + i * 128..256 + i * 128 + 128])
+                } else {
+                    "unknown peer".into()
+                };
+                info.push((v.clone(), ty, peer));
+            }
+        }
+        let mut st = Stub::new(base);
+        let mut linger = 0u64;
+        let need = Stub::SYSCALL_SIZE * 2 + Stub::STORE_SIZE + 3;
+        if rebuild {
+            for ep in &s.epolls {
+                let regs: Vec<&procfs::EpollReg> = ep
+                    .regs
+                    .iter()
+                    .filter(|r| procfs::fd_ino(pid, r.tfd) == Some(r.ino))
+                    .collect();
+                if !st.room(need, 0) {
+                    self.run_stub(pid, &mut st)?;
+                    st = Stub::new(base);
+                    linger = 0;
+                }
+                let cl = if ep.cloexec { libc::EPOLL_CLOEXEC as u64 } else { 0 };
+                st.syscall(NR_EPOLL_CREATE1, &[Arg::Imm(cl)]);
+                st.save_result();
+                for r in regs {
+                    if !st.room(need, 32) {
+                        self.run_stub(pid, &mut st)?;
+                        st = Stub::new(base);
+                        linger = 0;
+                    }
+                    let mut b = [0u8; 12];
+                    b[..4].copy_from_slice(&r.events.to_le_bytes());
+                    b[4..].copy_from_slice(&r.data.to_le_bytes());
+                    let ev = st.konst(&b);
+                    st.syscall(NR_EPOLL_CTL, &[Arg::Saved, Arg::Imm(1), Arg::Imm(r.tfd as u64), Arg::Imm(ev)]);
+                }
+                if !st.room(need * 2, 0) {
+                    self.run_stub(pid, &mut st)?;
+                    st = Stub::new(base);
+                    linger = 0;
+                }
+                let fl = if ep.cloexec { libc::O_CLOEXEC as u64 } else { 0 };
+                st.syscall(NR_DUP3, &[Arg::Saved, Arg::Imm(ep.fd as u64), Arg::Imm(fl)]);
+                st.syscall(NR_CLOSE, &[Arg::Saved]);
+            }
+        }
+        let mut dropped = Vec::new();
+        for (v, ty, peer) in info {
+            if ty != libc::SOCK_STREAM && ty != libc::SOCK_SEQPACKET {
+                continue;
+            }
+            if !st.room(need * 2, 32) {
+                self.run_stub(pid, &mut st)?;
+                st = Stub::new(base);
+                linger = 0;
+            }
+            if linger == 0 {
+                linger = st.konst(&[1, 0, 0, 0, 0, 0, 0, 0]);
+            }
+            st.syscall(NR_SETSOCKOPT, &[Arg::Imm(v.fd as u64), Arg::Imm(libc::SOL_SOCKET as u64), Arg::Imm(libc::SO_LINGER as u64), Arg::Imm(linger), Arg::Imm(8)]);
+            st.syscall(NR_SHUTDOWN, &[Arg::Imm(v.fd as u64), Arg::Imm(libc::SHUT_RDWR as u64)]);
+            dropped.push((v, peer));
+        }
+        if !st.is_empty() {
+            self.run_stub(pid, &mut st)?;
+        }
+        Ok(dropped)
+    }
+
+    fn restore_slow(&mut self, s: &Snapshot, present: &[ReadRec], rebuild: bool) -> io::Result<Vec<(ReadRec, String)>> {
+        let pid = s.pid;
+        let insn = s.regs.rip;
+        let m = self.inject(pid, insn, NR_MMAP, &[0, 4096, 3, 0x22, u64::MAX, 0])?;
+        if m < 0 {
+            return Err(io::Error::from_raw_os_error((-m) as i32));
+        }
+        let scratch = m as u64;
         for ep in s.epolls.iter().filter(|_| rebuild) {
             let cl = if ep.cloexec { libc::EPOLL_CLOEXEC as u64 } else { 0 };
             let nfd = self.inject(pid, insn, NR_EPOLL_CREATE1, &[cl])?;
@@ -1103,10 +1286,7 @@ impl Sup {
             self.inject(pid, insn, NR_CLOSE, &[nfd as u64])?;
         }
         let mut dropped = Vec::new();
-        for v in victims {
-            if procfs::fd_kind(pid, v.fd) != Some(FdKind::Socket(v.ino)) {
-                continue;
-            }
+        for v in present {
             let ty = self.getsockopt(pid, insn, scratch, v.fd, libc::SO_TYPE)?;
             if ty == libc::SOCK_STREAM || ty == libc::SOCK_SEQPACKET {
                 let mut b = [0u8; 8];
@@ -1115,30 +1295,10 @@ impl Sup {
                 self.inject(pid, insn, NR_SETSOCKOPT, &[v.fd as u64, libc::SOL_SOCKET as u64, libc::SO_LINGER as u64, scratch, 8])?;
                 let peer = self.peername(pid, insn, scratch, v.fd)?;
                 self.inject(pid, insn, NR_SHUTDOWN, &[v.fd as u64, libc::SHUT_RDWR as u64])?;
-                self.chain_victims.push_back(v.ino);
                 dropped.push((v.clone(), peer));
             }
         }
-        if mapped {
-            self.inject(pid, insn, NR_MUNMAP, &[scratch, 4096])?;
-        }
-        sys::set_regs(pid, &s.regs)?;
-        self.live = pid;
-        self.live_tids.clear();
-        self.live_tids.insert(pid);
-        self.skip.clear();
-        self.consumed = true;
-        self.fresh_after_newest = false;
-        self.next_post_restore = true;
-        self.epfds = s.epolls.iter().map(|e| e.fd).collect();
-        if self.orig_threads > 1 && !self.warned_threads {
-            self.warned_threads = true;
-            self.log(&format!(
-                "note: the restored process has 1 thread; the original had {}. Idle helper threads are not recreated.",
-                self.orig_threads
-            ));
-        }
-        self.resume(pid, 0);
+        self.inject(pid, insn, NR_MUNMAP, &[scratch, 4096])?;
         Ok(dropped)
     }
 

@@ -1,6 +1,7 @@
 mod control;
 mod procfs;
 mod seccomp;
+mod stub;
 mod sup;
 mod sys;
 
