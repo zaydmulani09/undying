@@ -1,0 +1,24 @@
+== kvserver throughput, 8 clients, 10s each
+plain        {"ok":1060875,"failed":0,"wrong":0,"rps":105952,"poisons":0,"dropped":0,"not_dropped":0,"state_ok":true,"seconds":10.01}
+exact        {"ok":34271,"failed":0,"wrong":0,"rps":3423,"poisons":0,"dropped":0,"not_dropped":0,"state_ok":true,"seconds":10.01}
+exact-nosec  {"ok":32371,"failed":0,"wrong":0,"rps":3232,"poisons":0,"dropped":0,"not_dropped":0,"state_ok":true,"seconds":10.01}
+interval10   {"ok":162282,"failed":0,"wrong":0,"rps":16208,"poisons":0,"dropped":0,"not_dropped":0,"state_ok":true,"seconds":10.01}
+interval100  {"ok":166425,"failed":0,"wrong":0,"rps":16621,"poisons":0,"dropped":0,"not_dropped":0,"state_ok":true,"seconds":10.01}
+== kvserver with a poison request every 25 ms, 8 clients, 10s
+undying      {"ok":27479,"failed":0,"wrong":0,"rps":2739,"poisons":295,"dropped":295,"not_dropped":0,"state_ok":true,"seconds":10.03}
+snapshots taken 28410 (avg 235 us each, last 200: avg 253 us)
+rescues 295, rewinds 0, escalations 0, restarts from scratch 0
+recovery time p50 244 us p99 667 us max 2.08 ms
+restart-loop {"ok":123023,"failed":770,"wrong":624,"rps":12279,"poisons":395,"dropped":80,"not_dropped":315,"state_ok":false,"seconds":10.02}
+== client-visible downtime per crash (poison, then time until PING works on a new connection)
+undying      {"poisons":60,"p50_ms":2.30,"p99_ms":5.15,"max_ms":5.50}
+restart-loop {"poisons":30,"p50_ms":104.28,"p99_ms":105.73,"max_ms":115.06}
+restart-0s   {"poisons":30,"p50_ms":4.13,"p99_ms":5.72,"max_ms":7.03}
+== redis-benchmark SET/GET, 8 clients, 20000 requests
+plain        SET,118343.20 GET,113636.37 
+exact        SET,2372.76 GET,2493.14 
+interval10   SET,19193.86 GET,16406.89 
+== snapshot cost against redis dataset size
+keys 0        dbsize after segfault 1        rss 5908 kB, last 200: avg 287 us, segfault to next PING 13 ms
+keys 100000   dbsize after segfault 100001   rss 15108 kB, last 200: avg 402 us, segfault to next PING 11 ms
+keys 1000000  dbsize after segfault 1000001  rss 94836 kB, last 200: avg 1094 us, segfault to next PING 14 ms

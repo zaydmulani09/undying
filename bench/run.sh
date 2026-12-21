@@ -64,7 +64,6 @@ printf '%-12s %s\n' restart-0s "$("$K" poison --port $port --kind random --count
 stop
 
 if command -v redis-server >/dev/null; then
-    rargs="--save '' --appendonly no --enable-debug-command yes --bind 127.0.0.1 --loglevel warning"
     echo "== redis-benchmark SET/GET, 8 clients, 20000 requests"
     for mode in plain exact interval10; do
         port=$((port + 1))
@@ -75,7 +74,7 @@ if command -v redis-server >/dev/null; then
         esac
         spid=$!
         sleep 0.7
-        printf '%-12s %s\n' "$mode" "$(redis-benchmark -p $port -c 8 -n 20000 -t set,get -q 2>/dev/null | tr '\r' '\n' | grep -E '^(SET|GET):' | sed 's/ requests per second.*//' | tr '\n' ' ')"
+        printf '%-12s %s\n' "$mode" "$(redis-benchmark -p $port -c 8 -n 20000 -t set,get --csv 2>/dev/null | grep -E '^"(SET|GET)"' | cut -d, -f1,2 | tr -d '"' | tr '\n' ' ')"
         stop
     done
     echo "== snapshot cost against redis dataset size"

@@ -271,7 +271,7 @@ fn load(args: &[String], port: u16) {
                 .and_then(|mut c| c.call(&format!("GET {}", shared_key)))
                 .unwrap_or_else(|_| "?".into());
             print!(
-                "\rsuccessful requests {:>8}   failed {:>3}   wrong {:>3}   {} = {:<8}",
+                "\rsuccessful requests {:>7}   failed {}   wrong {}   {} = {:<8}",
                 ok.load(Ordering::Relaxed),
                 failed.load(Ordering::Relaxed),
                 wrong.load(Ordering::Relaxed),

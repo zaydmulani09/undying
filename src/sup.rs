@@ -927,16 +927,16 @@ impl Sup {
             ip,
             place: procfs::symbolize(self.live, ip),
         };
-        let peers = self.absent_peers();
+        let peers = self.absent_peers(1);
         self.kill_live_async();
         self.rescue(Some(c), peers, 1);
     }
 
-    fn absent_peers(&self) -> Vec<(i32, String)> {
-        let s = match self.snaps.back() {
-            Some(s) => s,
-            None => return Vec::new(),
-        };
+    fn absent_peers(&self, steps: usize) -> Vec<(i32, String)> {
+        if steps == 0 || steps > self.snaps.len() {
+            return Vec::new();
+        }
+        let s = &self.snaps[self.snaps.len() - steps];
         let live = self.live;
         self.push_reads_since(s.seq)
             .iter()
@@ -1337,7 +1337,11 @@ impl Sup {
         let mut all = drop_desc.clone();
         all.extend(gone);
         let who = if all.is_empty() {
-            "no connection was being read".to_string()
+            if crash.is_some() {
+                "no connection was being read".to_string()
+            } else {
+                "no connection had to be dropped".to_string()
+            }
         } else {
             format!("dropped {}", all.join(", "))
         };
@@ -1485,14 +1489,13 @@ impl Sup {
         if steps == 0 || steps > self.snaps.len() {
             return format!("error: steps must be between 1 and {}\n", self.snaps.len());
         }
-        let peers = self.absent_peers();
+        let peers = self.absent_peers(steps);
         let old = self.live;
-        for t in self.live_tids.clone() {
-            let _ = sys::interrupt(t);
-        }
+        let target = &self.snaps[self.snaps.len() - steps];
+        let (tid, age) = (target.id, fmt_dur(target.taken.elapsed().as_micros() as u64));
         self.kill_live();
         self.rescue(None, peers, steps);
-        format!("ok: pid {} rolled back {} snapshot(s); now pid {}\n", old, steps, self.live)
+        format!("ok: pid {} rolled back to snapshot #{} taken {} ago; now pid {}\n", old, tid, age, self.live)
     }
 
     pub fn status(&self) -> String {
