@@ -128,7 +128,7 @@ fn redis_counters_exact_under_segfault_storm() {
                 let key = format!("counter:{}", w);
                 for i in 1..=1500u64 {
                     assert_eq!(c.cmd(&["INCR", &key]), i.to_string(), "worker {} step {}", w, i);
-                    assert_eq!(c.cmd(&["INCRBY", "total", "1"]).parse::<u64>().is_ok(), true);
+                    assert!(c.cmd(&["INCRBY", "total", "1"]).parse::<u64>().is_ok());
                 }
             })
         })

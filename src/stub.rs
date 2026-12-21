@@ -25,7 +25,7 @@ impl Stub {
     }
 
     pub fn room(&self, code: usize, data: usize) -> bool {
-        self.code.len() + code + 1 <= CODE_MAX && self.data.len() + data <= PAGE as usize - CODE_MAX
+        self.code.len() + code < CODE_MAX && self.data.len() + data <= PAGE as usize - CODE_MAX
     }
 
     pub fn is_empty(&self) -> bool {
@@ -33,7 +33,7 @@ impl Stub {
     }
 
     pub fn konst(&mut self, bytes: &[u8]) -> u64 {
-        while self.data.len() % 16 != 0 {
+        while !self.data.len().is_multiple_of(16) {
             self.data.push(0);
         }
         let at = self.base + CODE_MAX as u64 + self.data.len() as u64;

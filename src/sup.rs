@@ -451,18 +451,9 @@ impl Sup {
                 })?;
                 let _ = sys::interrupt(t);
                 seized.insert(t);
-                loop {
-                    match sys::wait(t, false)? {
-                        Wait::Stopped(_, sig, ev) => {
-                            if ev == 0 && sig != SYSGOOD {
-                                let _ = sys::syscall(t, sig);
-                            } else {
-                                let _ = sys::syscall(t, 0);
-                            }
-                            break;
-                        }
-                        _ => break,
-                    }
+                if let Wait::Stopped(_, sig, ev) = sys::wait(t, false)? {
+                    let pass = if ev == 0 && sig != SYSGOOD { sig } else { 0 };
+                    let _ = sys::syscall(t, pass);
                 }
             }
         }
@@ -609,10 +600,10 @@ impl Sup {
     fn on_live_stop(&mut self, tid: i32, sig: i32, ev: i32) {
         if ev == 0 && sig == SYSGOOD || ev == sys::EV_SECCOMP {
             if let Ok(info) = sys::syscall_info(tid) {
-                if info.op == sys::SysOp::Entry || info.op == sys::SysOp::Seccomp {
-                    if !self.on_entry(tid, info.nr, info.args) {
-                        return;
-                    }
+                if (info.op == sys::SysOp::Entry || info.op == sys::SysOp::Seccomp)
+                    && !self.on_entry(tid, info.nr, info.args)
+                {
+                    return;
                 }
             }
             if self.live_tids.contains(&tid) {
@@ -864,11 +855,8 @@ impl Sup {
         if child == 0 {
             child = rval as i32;
         }
-        loop {
-            match sys::wait(child, false)? {
-                Wait::Stopped(..) => break,
-                _ => return Err(io::Error::other("snapshot died at birth")),
-            }
+        if !matches!(sys::wait(child, false)?, Wait::Stopped(..)) {
+            return Err(io::Error::other("snapshot died at birth"));
         }
         if self.attach {
             let _ = sys::set_options(child, self.opts() | libc::PTRACE_O_EXITKILL as i64);
@@ -1667,7 +1655,7 @@ impl Sup {
                     saved.orig_rax = u64::MAX;
                 } else if (saved.orig_rax as i64) >= 0 {
                     match saved.rax as i64 {
-                        -512 | -513 | -514 => {
+                        -514..=-512 => {
                             saved.rax = saved.orig_rax;
                             saved.rip -= 2;
                         }

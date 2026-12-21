@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test servers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y redis-server nginx libpcre2-dev zlib1g-dev
+          sudo systemctl stop redis-server nginx || true
+      - name: Allow ptrace attach to non-children
+        run: sudo sysctl kernel.yama.ptrace_scope=0
+      - name: Build nginx crash module
+        run: ./tests/nginx/build-module.sh
+      - name: Build
+        run: cargo build --release --all-targets
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+      - name: Test
+        run: |
+          for i in 1 2 3; do
+            cargo test --release -- --test-threads=2
+          done
