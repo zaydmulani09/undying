@@ -840,7 +840,7 @@ impl Sup {
         back.rip -= 2;
         back.rax = regs.orig_rax;
         self.last_insn = Some(back.rip);
-        let queued: Vec<i32> = self.reap.drain(..).collect();
+        let queued: Vec<i32> = std::mem::take(&mut self.reap);
         for z in queued {
             let _ = self.inject(tid, back.rip, NR_WAIT4, &[z as u64, 0, (libc::__WALL | libc::WNOHANG) as u64, 0]);
         }
@@ -1618,7 +1618,7 @@ impl Sup {
         for s in &snaps {
             sys::kill(s.pid, libc::SIGKILL);
         }
-        let mut zombies: Vec<i32> = self.reap.drain(..).collect();
+        let mut zombies: Vec<i32> = std::mem::take(&mut self.reap);
         let mut waits: Vec<(i32, i32)> = snaps.iter().map(|s| (s.pid, s.parent)).collect();
         waits.extend(self.dying.drain());
         for (pid, parent) in waits {
