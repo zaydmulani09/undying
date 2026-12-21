@@ -94,20 +94,64 @@ fn main() {
             let kind = arg(&args, "--kind", "hello");
             let count: u64 = arg(&args, "--count", "1").parse().unwrap();
             let every: u64 = arg(&args, "--every-ms", "1000").parse().unwrap();
+            let measure = flag(&args, "--measure");
+            let quiet = flag(&args, "--quiet");
+            let mut downs: Vec<f64> = Vec::new();
             for i in 0..count {
                 let k = if kind == "random" { KINDS[i as usize % KINDS.len()] } else { kind.as_str() };
                 let cmd = poison_cmd(k);
                 let shown = if cmd.len() > 24 { format!("{}...", &cmd[..24]) } else { cmd.clone() };
-                match poison_once(port, k) {
-                    Ok(r) => println!("sent {:<28} -> {}", shown, r),
-                    Err(r) => println!("sent {:<28} -> {}", shown, r),
+                let t0 = Instant::now();
+                let res = poison_once(port, k);
+                if measure {
+                    loop {
+                        if let Ok(mut c) = Conn::open(port) {
+                            if c.call("PING").map(|r| r == "PONG").unwrap_or(false) {
+                                break;
+                            }
+                        }
+                        if t0.elapsed() > Duration::from_secs(10) {
+                            break;
+                        }
+                        thread::sleep(Duration::from_micros(200));
+                    }
+                    downs.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                if !quiet {
+                    match res {
+                        Ok(r) => println!("sent {:<28} -> {}", shown, r),
+                        Err(r) => println!("sent {:<28} -> {}", shown, r),
+                    }
                 }
                 if i + 1 < count {
                     thread::sleep(Duration::from_millis(every));
                 }
             }
+            if measure && !downs.is_empty() {
+                downs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                let p = |q: f64| downs[((downs.len() - 1) as f64 * q) as usize];
+                println!(
+                    "{{\"poisons\":{},\"p50_ms\":{:.2},\"p99_ms\":{:.2},\"max_ms\":{:.2}}}",
+                    downs.len(),
+                    p(0.5),
+                    p(0.99),
+                    downs[downs.len() - 1]
+                );
+            }
         }
         "load" => load(&args, port),
+        "wait" => {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                if let Ok(mut c) = Conn::open(port) {
+                    if c.call("PING").is_ok() {
+                        return;
+                    }
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            std::process::exit(1);
+        }
         _ => {
             eprintln!("usage: kvload load|poison|cmd --port P ...");
             std::process::exit(2);

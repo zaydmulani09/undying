@@ -18,6 +18,7 @@ const NR_EPOLL_CTL: i64 = 233;
 const NR_EPOLL_CREATE1: i64 = 291;
 const NR_DUP3: i64 = 292;
 const NR_WAIT4: i64 = 61;
+const NR_GETPEERNAME: i64 = 52;
 
 pub struct Config {
     pub keep: usize,
@@ -86,6 +87,7 @@ struct Stats {
     by_signal: BTreeMap<String, u64>,
     by_peer: BTreeMap<String, u64>,
     skipped_busy_threads: u64,
+    recent_ns: VecDeque<u64>,
 }
 
 pub struct Sup {
@@ -112,6 +114,7 @@ pub struct Sup {
     epfds: std::collections::BTreeSet<i32>,
     chain_victims: VecDeque<u64>,
     tcb_addr: Option<u64>,
+    last_wait_seq: u64,
     last_insn: Option<u64>,
     stopping: bool,
     exit_code: Option<i32>,
@@ -156,6 +159,41 @@ fn jstr(s: &str) -> String {
     }
     o.push('"');
     o
+}
+
+fn same_regs(a: &[procfs::EpollReg], b: &[procfs::EpollReg]) -> bool {
+    let key = |r: &procfs::EpollReg| (r.tfd, r.events, r.data, r.ino);
+    let mut x: Vec<_> = a.iter().map(key).collect();
+    let mut y: Vec<_> = b.iter().map(key).collect();
+    x.sort();
+    y.sort();
+    x == y
+}
+
+fn sockaddr_str(b: &[u8]) -> String {
+    let fam = u16::from_le_bytes([b[0], b[1]]) as i32;
+    let port = u16::from_be_bytes([b[2], b[3]]);
+    match fam {
+        libc::AF_INET => format!("{}.{}.{}.{}:{}", b[4], b[5], b[6], b[7], port),
+        libc::AF_INET6 => {
+            let mut a = [0u8; 16];
+            a.copy_from_slice(&b[8..24]);
+            let ip = std::net::Ipv6Addr::from(a);
+            match ip.to_ipv4_mapped() {
+                Some(v4) => format!("{}:{}", v4, port),
+                None => format!("[{}]:{}", ip, port),
+            }
+        }
+        libc::AF_UNIX => {
+            let path: Vec<u8> = b[2..].iter().take_while(|c| **c != 0).copied().collect();
+            if path.is_empty() {
+                "unix socket".into()
+            } else {
+                format!("unix:{}", String::from_utf8_lossy(&path))
+            }
+        }
+        _ => "unknown peer".into(),
+    }
 }
 
 fn fmt_dur(us: u64) -> String {
@@ -232,6 +270,7 @@ impl Sup {
             epfds: Default::default(),
             chain_victims: VecDeque::new(),
             tcb_addr: None,
+            last_wait_seq: 0,
             last_insn: None,
             stopping: false,
             exit_code: None,
@@ -654,6 +693,7 @@ impl Sup {
             Class::Wait => {
                 if seccomp::is_epoll_wait(nr) {
                     self.epfds.insert(args[0] as i32);
+                    self.last_wait_seq = seq;
                 }
                 self.maybe_snapshot(tid, seq, nr, args[0])
             }
@@ -864,6 +904,10 @@ impl Sup {
         self.restarts_in_row = 0;
         self.stats.snapshots += 1;
         self.stats.snap_ns += t0.elapsed().as_nanos();
+        self.stats.recent_ns.push_back(t0.elapsed().as_nanos() as u64);
+        if self.stats.recent_ns.len() > 200 {
+            self.stats.recent_ns.pop_front();
+        }
         Ok(())
     }
 
@@ -889,17 +933,30 @@ impl Sup {
             ip,
             place: procfs::symbolize(self.live, ip),
         };
-        let since = match self.snaps.back() {
-            Some(s) => self.push_reads_since(s.seq),
-            None => Vec::new(),
+        let peers = self.absent_peers();
+        self.kill_live_async();
+        self.rescue(Some(c), peers, 1);
+    }
+
+    fn absent_peers(&self) -> Vec<(i32, String)> {
+        let s = match self.snaps.back() {
+            Some(s) => s,
+            None => return Vec::new(),
         };
         let live = self.live;
-        let peers: Vec<(i32, String)> = since
+        self.push_reads_since(s.seq)
             .iter()
+            .filter(|r| procfs::fd_kind(s.pid, r.fd) != Some(FdKind::Socket(r.ino)))
             .map(|r| (r.fd, procfs::peer_of(live, r.ino).unwrap_or_else(|| "unknown peer".into())))
-            .collect();
-        self.kill_live();
-        self.rescue(Some(c), peers, 1);
+            .collect()
+    }
+
+    fn kill_live_async(&mut self) {
+        sys::kill(self.live, libc::SIGKILL);
+        for t in self.live_tids.drain() {
+            self.dying.insert(t, 0);
+        }
+        self.skip.clear();
     }
 
     fn kill_live(&mut self) {
@@ -998,7 +1055,7 @@ impl Sup {
         }
     }
 
-    fn restore(&mut self, s: Snapshot, victims: &[ReadRec]) -> io::Result<Vec<ReadRec>> {
+    fn restore(&mut self, s: Snapshot, victims: &[ReadRec]) -> io::Result<Vec<(ReadRec, String)>> {
         let pid = s.pid;
         if !self.attach {
             unsafe {
@@ -1010,12 +1067,22 @@ impl Sup {
             let _ = sys::set_options(pid, self.opts());
         }
         let insn = s.regs.rip;
-        let scratch = self.inject(pid, insn, NR_MMAP, &[0, 4096, 3, 0x22, u64::MAX, 0])?;
-        if scratch < 0 {
-            return Err(io::Error::from_raw_os_error((-scratch) as i32));
+        let mut scratch = (s.regs.rsp - 2048) & !0xf;
+        let mut mapped = false;
+        if sys::write_mem(pid, scratch, &[0u8; 512]).is_err() {
+            let m = self.inject(pid, insn, NR_MMAP, &[0, 4096, 3, 0x22, u64::MAX, 0])?;
+            if m < 0 {
+                return Err(io::Error::from_raw_os_error((-m) as i32));
+            }
+            scratch = m as u64;
+            mapped = true;
         }
-        let scratch = scratch as u64;
-        for ep in &s.epolls {
+        let rebuild = self.last_wait_seq >= s.seq
+            || s.epolls.iter().any(|ep| match procfs::epoll_state(pid, ep.fd) {
+                Some(now) => !same_regs(&now.regs, &ep.regs),
+                None => true,
+            });
+        for ep in s.epolls.iter().filter(|_| rebuild) {
             let cl = if ep.cloexec { libc::EPOLL_CLOEXEC as u64 } else { 0 };
             let nfd = self.inject(pid, insn, NR_EPOLL_CREATE1, &[cl])?;
             if nfd < 0 {
@@ -1041,18 +1108,20 @@ impl Sup {
                 continue;
             }
             let ty = self.getsockopt(pid, insn, scratch, v.fd, libc::SO_TYPE)?;
-            let listening = self.getsockopt(pid, insn, scratch, v.fd, libc::SO_ACCEPTCONN)?;
-            if (ty == libc::SOCK_STREAM || ty == libc::SOCK_SEQPACKET) && listening == 0 {
+            if ty == libc::SOCK_STREAM || ty == libc::SOCK_SEQPACKET {
                 let mut b = [0u8; 8];
                 b[..4].copy_from_slice(&1i32.to_le_bytes());
                 sys::write_mem(pid, scratch, &b)?;
                 self.inject(pid, insn, NR_SETSOCKOPT, &[v.fd as u64, libc::SOL_SOCKET as u64, libc::SO_LINGER as u64, scratch, 8])?;
+                let peer = self.peername(pid, insn, scratch, v.fd)?;
                 self.inject(pid, insn, NR_SHUTDOWN, &[v.fd as u64, libc::SHUT_RDWR as u64])?;
                 self.chain_victims.push_back(v.ino);
-                dropped.push(v.clone());
+                dropped.push((v.clone(), peer));
             }
         }
-        self.inject(pid, insn, NR_MUNMAP, &[scratch, 4096])?;
+        if mapped {
+            self.inject(pid, insn, NR_MUNMAP, &[scratch, 4096])?;
+        }
         sys::set_regs(pid, &s.regs)?;
         self.live = pid;
         self.live_tids.clear();
@@ -1071,6 +1140,18 @@ impl Sup {
         }
         self.resume(pid, 0);
         Ok(dropped)
+    }
+
+    fn peername(&mut self, pid: i32, insn: u64, scratch: u64, fd: i32) -> io::Result<String> {
+        let mut b = [0u8; 136];
+        b[128..132].copy_from_slice(&128i32.to_le_bytes());
+        sys::write_mem(pid, scratch, &b)?;
+        let r = self.inject(pid, insn, NR_GETPEERNAME, &[fd as u64, scratch, scratch + 128])?;
+        if r < 0 {
+            return Ok("unknown peer".into());
+        }
+        sys::read_mem(pid, scratch, &mut b[..128])?;
+        Ok(sockaddr_str(&b[..128]))
     }
 
     fn getsockopt(&mut self, pid: i32, insn: u64, scratch: u64, fd: i32, opt: i32) -> io::Result<i32> {
@@ -1094,26 +1175,15 @@ impl Sup {
         new_pid: i32,
         sid: u64,
         age: Duration,
-        dropped: &[ReadRec],
+        dropped: &[(ReadRec, String)],
         peers: &[(i32, String)],
         us: u64,
         escalated: bool,
     ) {
-        let drop_desc: Vec<String> = dropped
-            .iter()
-            .map(|d| {
-                let p = peers
-                    .iter()
-                    .find(|(fd, _)| *fd == d.fd)
-                    .map(|(_, p)| p.clone())
-                    .or_else(|| procfs::peer_of(new_pid, d.ino))
-                    .unwrap_or_else(|| "unknown peer".into());
-                format!("{} (fd {})", p, d.fd)
-            })
-            .collect();
+        let drop_desc: Vec<String> = dropped.iter().map(|(d, p)| format!("{} (fd {})", p, d.fd)).collect();
         let gone: Vec<String> = peers
             .iter()
-            .filter(|(fd, _)| !dropped.iter().any(|d| d.fd == *fd))
+            .filter(|(fd, _)| !dropped.iter().any(|(d, _)| d.fd == *fd))
             .map(|(fd, p)| format!("{} (fd {}, closed with the dead process)", p, fd))
             .collect();
         let mut all = drop_desc.clone();
@@ -1267,13 +1337,7 @@ impl Sup {
         if steps == 0 || steps > self.snaps.len() {
             return format!("error: steps must be between 1 and {}\n", self.snaps.len());
         }
-        let s = &self.snaps[self.snaps.len() - steps];
-        let since = self.push_reads_since(s.seq);
-        let live = self.live;
-        let peers: Vec<(i32, String)> = since
-            .iter()
-            .map(|r| (r.fd, procfs::peer_of(live, r.ino).unwrap_or_else(|| "unknown peer".into())))
-            .collect();
+        let peers = self.absent_peers();
         let old = self.live;
         for t in self.live_tids.clone() {
             let _ = sys::interrupt(t);
@@ -1288,7 +1352,7 @@ impl Sup {
         let mode = if self.attach { "attach" } else { "launch" };
         let engine = if self.cfg.seccomp { "seccomp filter" } else { "ptrace syscall stops" };
         o.push_str(&format!("undying pid {} ({} mode, {})\n", std::process::id(), mode, engine));
-        o.push_str(&format!("server pid {} ({})\n", self.live, procfs::comm(self.live)));
+        o.push_str(&format!("server pid {} ({}), rss {} kB\n", self.live, procfs::comm(self.live), procfs::rss_kb(self.live)));
         o.push_str(&format!("uptime {:.1} s\n", self.started.elapsed().as_secs_f64()));
         let mem: u64 = self.snaps.iter().map(|s| procfs::private_dirty_kb(s.pid)).sum();
         o.push_str(&format!("snapshots kept {} of {} (private dirty memory {} kB)\n", self.snaps.len(), self.cfg.keep, mem));
@@ -1306,7 +1370,12 @@ impl Sup {
         } else {
             0
         };
-        o.push_str(&format!("snapshots taken {} (avg {} us each)\n", self.stats.snapshots, avg));
+        let recent = if self.stats.recent_ns.is_empty() {
+            0
+        } else {
+            self.stats.recent_ns.iter().sum::<u64>() / self.stats.recent_ns.len() as u64 / 1000
+        };
+        o.push_str(&format!("snapshots taken {} (avg {} us each, last {}: avg {} us)\n", self.stats.snapshots, avg, self.stats.recent_ns.len(), recent));
         o.push_str(&format!(
             "rescues {}, rewinds {}, escalations {}, restarts from scratch {}\n",
             self.stats.rescues, self.stats.rewinds, self.stats.escalations, self.stats.restarts

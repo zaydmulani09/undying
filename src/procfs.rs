@@ -215,12 +215,21 @@ pub fn symbolize(pid: i32, ip: u64) -> String {
 }
 
 pub fn peer_of(pid: i32, ino: u64) -> Option<String> {
+    use std::io::BufRead;
+    let want = ino.to_string();
     for (file, v6) in [("tcp", false), ("tcp6", true), ("udp", false), ("udp6", true)] {
-        let text = match fs::read_to_string(format!("/proc/{}/net/{}", pid, file)) {
-            Ok(t) => t,
+        let f = match fs::File::open(format!("/proc/{}/net/{}", pid, file)) {
+            Ok(f) => f,
             Err(_) => continue,
         };
-        for line in text.lines().skip(1) {
+        for line in std::io::BufReader::with_capacity(65536, f).lines().skip(1) {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            if !line.contains(want.as_str()) {
+                continue;
+            }
             let t: Vec<&str> = line.split_whitespace().collect();
             if t.len() < 10 {
                 continue;
@@ -265,4 +274,10 @@ fn parse_addr(s: &str, v6: bool) -> Option<String> {
         return Some(format!("{}:{}", v4, port));
     }
     Some(format!("[{}]:{}", a, port))
+}
+
+pub fn rss_kb(pid: i32) -> u64 {
+    let s = fs::read_to_string(format!("/proc/{}/statm", pid)).unwrap_or_default();
+    let pages: u64 = s.split_whitespace().nth(1).and_then(|v| v.parse().ok()).unwrap_or(0);
+    pages * 4
 }
