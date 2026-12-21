@@ -1,0 +1,14 @@
+[package]
+name = "undying"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Run an unmodified server so a crashing request is rolled back to a fork snapshot instead of killing it"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+debug = false
+lto = true
+codegen-units = 1
